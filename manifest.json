@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.brandonwhitfield.codex-account-switch",
+  "name": "Codex Account Switch",
+  "version": "1.0.0",
+  "author": "Brandon Whitfield",
+  "license": "MIT",
+  "description": "Switch between locally saved Codex accounts from the Omarchy bar.",
+  "kinds": ["bar-widget"],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Codex Account Switch",
+    "description": "Shows the active Codex account and switches saved logins with process-safety confirmation.",
+    "category": "AI",
+    "aliases": ["codex-account", "account-switcher"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {}
+  }
+}

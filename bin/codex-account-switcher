@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Secure local account-profile backend for the Omarchy Codex widget."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+AUTH_FILE = CODEX_HOME / "auth.json"
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+ROOT = DATA_HOME / "codex-account-switcher"
+PROFILES = ROOT / "profiles"
+INDEX = ROOT / "accounts.json"
+LOCK = ROOT / ".lock"
+def executable_path(environment_name: str, packaged_path: str, *commands: str) -> Path:
+    override = os.environ.get(environment_name)
+    if override:
+        return Path(override)
+    packaged = Path(packaged_path)
+    if packaged.is_file():
+        return packaged
+    for command in commands:
+        discovered = shutil.which(command)
+        if discovered:
+            return Path(discovered)
+    return packaged
+
+
+CODEX_BIN = executable_path(
+    "CODEX_ACCOUNT_SWITCHER_CODEX_BIN",
+    "/usr/lib/chatgpt/resources/codex",
+    "codex",
+)
+CHATGPT_BIN = executable_path(
+    "CODEX_ACCOUNT_SWITCHER_APP_BIN",
+    "/usr/bin/chatgpt",
+    "chatgpt",
+    "codex-desktop",
+)
+
+
+class SwitcherError(RuntimeError):
+    pass
+
+
+def emit(status: str, message: str = "", **extra: Any) -> None:
+    payload = {"status": status, "message": message}
+    payload.update(extra)
+    print(json.dumps(payload, separators=(",", ":")))
+
+
+def secure_directories() -> None:
+    ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    PROFILES.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(ROOT, 0o700)
+    os.chmod(PROFILES, 0o700)
+
+
+def atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb", closefd=True) as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, mode)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def load_index() -> dict[str, Any]:
+    if not INDEX.exists():
+        return {"version": 1, "accounts": []}
+    try:
+        value = json.loads(INDEX.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SwitcherError(f"Account index is unreadable: {exc}") from exc
+    if not isinstance(value, dict) or not isinstance(value.get("accounts"), list):
+        raise SwitcherError("Account index has an invalid format")
+    return value
+
+
+def save_index(index: dict[str, Any]) -> None:
+    encoded = (json.dumps(index, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write(INDEX, encoded)
+
+
+def read_auth(path: Path) -> bytes:
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise SwitcherError(f"No Codex login found at {path}") from exc
+    try:
+        value = json.loads(data)
+    except json.JSONDecodeError as exc:
+        raise SwitcherError(f"Codex login file is invalid JSON: {exc}") from exc
+    if not isinstance(value, dict) or not value:
+        raise SwitcherError("Codex login file does not contain credentials")
+    return data
+
+
+def fingerprint(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def account_key(data: bytes) -> str:
+    """Return a non-secret stable account key without exposing token claims."""
+    value = json.loads(data)
+    tokens = value.get("tokens") if isinstance(value.get("tokens"), dict) else {}
+    candidates = [
+        value.get("account_id"),
+        value.get("accountId"),
+        tokens.get("account_id"),
+        tokens.get("accountId"),
+    ]
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate:
+            return "account:" + hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+
+    id_token = tokens.get("id_token") or value.get("id_token")
+    if isinstance(id_token, str) and id_token.count(".") >= 2:
+        try:
+            encoded = id_token.split(".")[1]
+            encoded += "=" * (-len(encoded) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(encoded).decode("utf-8"))
+            stable = [
+                claims.get("chatgpt_account_id"),
+                claims.get("organization_id"),
+                claims.get("sub"),
+                claims.get("email"),
+            ]
+            identity = "\x1f".join(str(item) for item in stable if item)
+            if identity:
+                return "claims:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+
+    return "file:" + fingerprint(data)
+
+
+def clean_label(raw: str) -> str:
+    label = " ".join(raw.strip().split())
+    if not label:
+        raise SwitcherError("Account name cannot be empty")
+    if len(label) > 80 or any(ord(character) < 32 for character in label):
+        raise SwitcherError("Account name must be 80 printable characters or fewer")
+    return label
+
+
+def safe_id(raw: str) -> str:
+    if not re.fullmatch(r"[a-f0-9-]{36}", raw):
+        raise SwitcherError("Invalid account id")
+    return raw
+
+
+def profile_path(account_id: str) -> Path:
+    return PROFILES / f"{safe_id(account_id)}.json"
+
+
+def codex_processes() -> list[int]:
+    matches: list[int] = []
+    own_pid = os.getpid()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == own_pid:
+            continue
+        try:
+            name = (entry / "comm").read_text(encoding="utf-8").strip().lower()
+        except (FileNotFoundError, PermissionError, ProcessLookupError, OSError):
+            continue
+        try:
+            executable = str((entry / "exe").resolve())
+        except (FileNotFoundError, PermissionError, ProcessLookupError, OSError):
+            executable = ""
+        if (
+            name == "codex"
+            or name.startswith("codex-")
+            or name in {"chatgpt", "chatgpt-desktop"}
+            or executable == "/usr/lib/chatgpt/ChatGPT"
+            or executable.startswith("/usr/lib/chatgpt/resources/")
+        ):
+            matches.append(pid)
+    return sorted(matches)
+
+
+def terminate_codex_processes(pids: list[int]) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError as exc:
+            raise SwitcherError(f"Could not stop Codex process {pid}") from exc
+    deadline = time.monotonic() + 8
+    remaining = set(pids)
+    while remaining and time.monotonic() < deadline:
+        alive: set[int] = set()
+        for pid in remaining:
+            try:
+                stat_fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()
+                if len(stat_fields) > 2 and stat_fields[2] != "Z":
+                    alive.add(pid)
+            except (FileNotFoundError, PermissionError, ProcessLookupError, OSError):
+                pass
+        remaining = alive
+        if remaining:
+            time.sleep(0.1)
+    if remaining:
+        raise SwitcherError("Codex did not close cleanly; account was not switched")
+
+
+def account_snapshot() -> dict[str, Any]:
+    index = load_index()
+    active_hash = ""
+    if AUTH_FILE.exists():
+        try:
+            active_hash = account_key(read_auth(AUTH_FILE))
+        except SwitcherError:
+            active_hash = ""
+
+    accounts = []
+    active_label = "Unknown account" if AUTH_FILE.exists() else "Not signed in"
+    for record in index["accounts"]:
+        if not isinstance(record, dict):
+            continue
+        account_id = str(record.get("id", ""))
+        label = str(record.get("label", "Unnamed account"))
+        try:
+            data = read_auth(profile_path(account_id))
+        except SwitcherError:
+            continue
+        active = bool(active_hash and account_key(data) == active_hash)
+        if active:
+            active_label = label
+        accounts.append({"id": account_id, "label": label, "active": active})
+
+    return {
+        "status": "ok",
+        "message": "",
+        "accounts": accounts,
+        "activeLabel": active_label,
+        "authFileExists": AUTH_FILE.exists(),
+        "runningCount": len(codex_processes()),
+    }
+
+
+def save_auth(label: str, data: bytes) -> dict[str, Any]:
+    wanted_label = clean_label(label)
+    identity = account_key(data)
+    index = load_index()
+
+    for record in index["accounts"]:
+        if not isinstance(record, dict):
+            continue
+        try:
+            existing = read_auth(profile_path(str(record.get("id", ""))))
+        except SwitcherError:
+            continue
+        if account_key(existing) == identity:
+            record["label"] = wanted_label
+            atomic_write(profile_path(str(record.get("id", ""))), data)
+            save_index(index)
+            return {"status": "ok", "message": f"Updated {wanted_label}"}
+
+    account_id = str(uuid.uuid4())
+    atomic_write(profile_path(account_id), data)
+    index["accounts"].append({"id": account_id, "label": wanted_label})
+    save_index(index)
+    return {"status": "ok", "message": f"Saved {wanted_label}"}
+
+
+def save_current(label: str) -> dict[str, Any]:
+    return save_auth(label, read_auth(AUTH_FILE))
+
+
+def refresh_active_profile() -> None:
+    """Preserve tokens Codex refreshed since this account was last selected."""
+    if not AUTH_FILE.exists():
+        return
+    try:
+        data = read_auth(AUTH_FILE)
+        identity = account_key(data)
+        index = load_index()
+    except SwitcherError:
+        return
+    for record in index["accounts"]:
+        if not isinstance(record, dict):
+            continue
+        try:
+            target = profile_path(str(record.get("id", "")))
+            if account_key(read_auth(target)) == identity:
+                atomic_write(target, data)
+                return
+        except SwitcherError:
+            continue
+
+
+def save_current_ui() -> dict[str, Any]:
+    try:
+        result = subprocess.run(
+            ["wofi", "--dmenu", "--prompt", "Codex account name"],
+            input="",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise SwitcherError("wofi is not installed") from exc
+    if result.returncode != 0:
+        return {"status": "cancelled", "message": "Account save cancelled"}
+    return save_current(result.stdout)
+
+
+def add_account_interactive() -> dict[str, Any]:
+    """Log into another account under an isolated CODEX_HOME."""
+    if not CODEX_BIN.is_file():
+        raise SwitcherError(f"Bundled Codex CLI was not found at {CODEX_BIN}")
+    print("Add another Codex account without logging out of the desktop app.")
+    print("The browser login below is isolated from your currently active account.\n")
+    try:
+        label = clean_label(input("Account name (for example Personal or Work): "))
+    except EOFError as exc:
+        raise SwitcherError("No account name was entered") from exc
+
+    login_home = Path(tempfile.mkdtemp(prefix="login-", dir=ROOT))
+    os.chmod(login_home, 0o700)
+    try:
+        atomic_write(
+            login_home / "config.toml",
+            b'cli_auth_credentials_store = "file"\n',
+        )
+        environment = os.environ.copy()
+        environment["CODEX_HOME"] = str(login_home)
+        print(f"\nSign into {label} in the browser window that opens.\n")
+        result = subprocess.run(
+            [str(CODEX_BIN), "login", "-c", 'cli_auth_credentials_store="file"'],
+            env=environment,
+            check=False,
+        )
+        if result.returncode != 0:
+            if result.returncode in {130, -signal.SIGINT}:
+                return {"status": "cancelled", "message": "Account login cancelled"}
+            raise SwitcherError(f"Codex login failed with exit code {result.returncode}")
+        saved = save_auth(label, read_auth(login_home / "auth.json"))
+        print(f"\n{saved['message']}. Your active desktop account was not changed.")
+        return saved
+    finally:
+        shutil.rmtree(login_home, ignore_errors=True)
+
+
+def launch_codex() -> None:
+    if not CHATGPT_BIN.is_file():
+        raise SwitcherError(f"Codex desktop launcher was not found at {CHATGPT_BIN}")
+    uwsm_app = shutil.which("uwsm-app")
+    command = [uwsm_app, "--", str(CHATGPT_BIN)] if uwsm_app else [str(CHATGPT_BIN)]
+    try:
+        subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise SwitcherError(f"Account switched, but Codex could not be reopened: {exc}") from exc
+
+
+def switch_account(account_id: str, terminate: bool, relaunch: bool) -> dict[str, Any]:
+    source = profile_path(account_id)
+    read_auth(source)
+    pids = codex_processes()
+    if pids and not terminate:
+        return {
+            "status": "codex_running",
+            "message": "Codex is running. Confirm to close it and switch accounts.",
+            "runningCount": len(pids),
+        }
+    if pids:
+        terminate_codex_processes(pids)
+    refresh_active_profile()
+    data = read_auth(source)
+    CODEX_HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    atomic_write(AUTH_FILE, data)
+    chosen = next(
+        (item for item in load_index()["accounts"] if isinstance(item, dict) and item.get("id") == account_id),
+        {},
+    )
+    label = str(chosen.get("label", "selected account"))
+    if relaunch:
+        launch_codex()
+    message = f"Switched to {label}. Codex is reopening." if relaunch else f"Switched to {label}."
+    return {"status": "ok", "message": message}
+
+
+def delete_account(account_id: str) -> dict[str, Any]:
+    target = profile_path(account_id)
+    index = load_index()
+    before = len(index["accounts"])
+    index["accounts"] = [
+        item for item in index["accounts"]
+        if not isinstance(item, dict) or item.get("id") != account_id
+    ]
+    if len(index["accounts"]) == before:
+        raise SwitcherError("Account was not found")
+    try:
+        target.unlink()
+    except FileNotFoundError:
+        pass
+    save_index(index)
+    return {"status": "ok", "message": "Removed saved account"}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Manage local Codex account profiles")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="Print account state as JSON")
+    save = commands.add_parser("save-current", help="Save the active Codex login")
+    save.add_argument("--label", required=True)
+    commands.add_parser("save-current-ui", help="Prompt for a label and save the active login")
+    commands.add_parser("add-account", help="Interactively log into and save another account")
+    switch = commands.add_parser("switch", help="Activate a saved account")
+    switch.add_argument("--id", required=True)
+    switch.add_argument("--terminate", action="store_true")
+    switch.add_argument("--relaunch", action="store_true")
+    delete = commands.add_parser("delete", help="Delete a saved account")
+    delete.add_argument("--id", required=True)
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    secure_directories()
+    with LOCK.open("a+", encoding="utf-8") as lock:
+        os.chmod(LOCK, 0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            if args.command == "list":
+                payload = account_snapshot()
+            elif args.command == "save-current":
+                payload = save_current(args.label)
+            elif args.command == "save-current-ui":
+                payload = save_current_ui()
+            elif args.command == "add-account":
+                payload = add_account_interactive()
+            elif args.command == "switch":
+                payload = switch_account(args.id, args.terminate, args.relaunch)
+            elif args.command == "delete":
+                payload = delete_account(args.id)
+            else:
+                raise SwitcherError("Unknown command")
+        except SwitcherError as exc:
+            emit("error", str(exc))
+            return 1
+    print(json.dumps(payload, separators=(",", ":")))
+    return 0 if payload.get("status") != "codex_running" else 4
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

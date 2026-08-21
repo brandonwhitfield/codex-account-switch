@@ -27,6 +27,62 @@ Panel {
   property int selectedIndex: 0
   property bool cursorActive: false
 
+  component PlainAccountButton: BorderSurface {
+    id: accountButton
+
+    property string text: ""
+    property bool selected: false
+    property bool hasCursor: false
+    property bool bordered: false
+    property color foreground: Color.foreground
+    property color accent: Color.accent
+    property string fontFamily: Style.font.family
+    property real fontSize: Style.font.body
+
+    signal clicked()
+    signal hovered(bool isHovered)
+
+    readonly property bool hot: mouseArea.containsMouse || hasCursor
+    readonly property color selectedColor: Style.selectedStateColor(foreground, accent)
+
+    implicitHeight: accountLabel.implicitHeight + Style.spacing.controlPaddingY * 2 + 2
+    color: hot
+      ? Style.hoverFillFor(foreground, accent)
+      : selected
+        ? Style.selectedFillFor(foreground, accent)
+        : "transparent"
+    borderSpec: bordered
+      ? Border.controlSpec(hot ? "hover-cursor" : "normal", foreground, accent)
+      : Border.none()
+    radius: Style.cornerRadius
+
+    Text {
+      id: accountLabel
+      anchors.centerIn: parent
+      width: Math.max(0, parent.width - Style.spacing.controlPaddingX * 2)
+      text: accountButton.text
+      textFormat: Text.PlainText
+      color: accountButton.selected ? accountButton.selectedColor : accountButton.foreground
+      font.family: accountButton.fontFamily
+      font.pixelSize: accountButton.fontSize
+      font.bold: accountButton.selected
+      elide: Text.ElideRight
+      horizontalAlignment: Text.AlignHCenter
+    }
+
+    MouseArea {
+      id: mouseArea
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: accountButton.clicked()
+    }
+
+    HoverHandler {
+      onHoveredChanged: accountButton.hovered(hovered)
+    }
+  }
+
   function parsePayload(raw) {
     try { return JSON.parse(String(raw || "").trim()) }
     catch (error) { return { status: "error", message: "Account helper returned invalid data" } }
@@ -183,7 +239,7 @@ Panel {
     bar: root.bar
     text: "󰊿"
     active: root.pendingAccountId !== ""
-    tooltipText: "Codex: " + root.activeLabel
+    tooltipText: "Switch Codex account"
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.saveCurrent()
       else root.toggle()
@@ -238,7 +294,6 @@ Panel {
           PanelHero {
             width: parent.width
             title: "Codex account"
-            meta: root.activeLabel
             foreground: root.foreground
             fontFamily: root.fontFamily
             iconComponent: Component {
@@ -249,6 +304,19 @@ Panel {
                 font.pixelSize: Style.font.display
               }
             }
+          }
+
+          Text {
+            width: parent.width
+            text: root.activeLabel
+            textFormat: Text.PlainText
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+            font.letterSpacing: 1.2
+            elide: Text.ElideRight
+            horizontalAlignment: Text.AlignHCenter
           }
 
           PanelSectionHeader {
@@ -276,7 +344,7 @@ Panel {
             Repeater {
               model: root.accounts
 
-              Button {
+              PlainAccountButton {
                 required property var modelData
                 required property int index
                 width: accountColumn.width
@@ -318,6 +386,7 @@ Panel {
               Text {
                 width: parent.width
                 text: "Close Codex, switch to “" + root.pendingAccountLabel + "”, and reopen it?"
+                textFormat: Text.PlainText
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -348,6 +417,7 @@ Panel {
             visible: root.statusText !== ""
             width: parent.width
             text: root.statusText
+            textFormat: Text.PlainText
             color: root.pendingAccountId !== "" ? root.urgent : root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption

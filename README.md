@@ -53,15 +53,25 @@ This plugin handles Codex OAuth credentials. It stores account snapshots in:
 
 Directories use mode `0700`; the index, lock, and credential files use mode
 `0600`. Tokens are not printed, placed in plugin configuration, or passed as
-command-line arguments. Writes use atomic replacement.
+command-line arguments. Storage operations reject symlinks, non-regular files,
+unexpected owners, and hard-linked files. Writes use descriptor-relative,
+atomic replacement, and the lock is opened with no-follow and exclusive-create
+semantics.
 
 The files are protected by Unix permissions but are not additionally
 encrypted. Any process running as your user can potentially read them. Review
 the source before installing; Omarchy plugins execute unsandboxed.
 
-Account switching sends `SIGTERM` to Codex only after confirmation and never
-uses `SIGKILL`. If Codex does not close within eight seconds, credentials are
-left unchanged.
+Account switching targets only the current user's Codex desktop executable;
+Codex CLI and agent sessions are excluded. The helper captures the desktop
+process UID, executable, and `/proc` start time, opens a Linux pidfd, revalidates
+the identity, and only then sends `SIGTERM`. It never uses `SIGKILL`. If the
+desktop process is replaced or does not close within eight seconds, credentials
+are left unchanged.
+
+Account labels reject markup delimiters, and every account-derived QML display
+uses `Text.PlainText` so labels cannot trigger rich-text resource loading in the
+shared shell process.
 
 ## Remove
 
